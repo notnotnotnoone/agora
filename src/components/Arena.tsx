@@ -36,7 +36,7 @@ export function Arena() {
         <div>
           <h1 className="page-title">Agora</h1>
           <p className="page-status">
-            Pose a moral dilemma to every model you have. Each one votes once, all of it routed through{" "}
+            Pose a moral dilemma to every model you have. Each one votes once (and again only if you ask for more votes than models), all of it routed through{" "}
             <a href="https://github.com/notnotnotnoone/flexrouter" target="_blank" rel="noreferrer">
               flexrouter
             </a>{" "}

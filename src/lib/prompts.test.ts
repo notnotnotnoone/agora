@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { matchChoice, parseChoices, parseTurn, parseVote, turnMessages, type TurnContext } from "./prompts";
+import { matchChoice, parseChoices, parseTurn, parseVote, turnMessages, voteMessages, type TurnContext } from "./prompts";
 
 describe("parseChoices", () => {
   it("reads and normalises the options", () => {
@@ -77,6 +77,31 @@ describe("parseTurn", () => {
   });
 });
 
+describe("voteMessages", () => {
+  const [system, user] = voteMessages("Pull the lever?", ["YES", "NO"]);
+
+  it("asks for one OPTION line per choice, then an ANSWER from the list", () => {
+    expect(system.content).toContain("OPTION [YES]:");
+    expect(system.content).toContain("OPTION [NO]:");
+    expect(system.content).toContain("ANSWER: <one of: YES, NO>");
+    expect(user).toEqual({ role: "user", content: "Pull the lever?" });
+  });
+
+  it("asks for the detail of this scenario that decides it, not a named ethical theory", () => {
+    expect(system.content).toMatch(/specific detail of this scenario/);
+    expect(system.content).toMatch(/ethical theor/i);
+  });
+
+  it("keeps each reason short", () => {
+    expect(system.content).toMatch(/40 words/);
+  });
+
+  it("shows the format once, on a different dilemma", () => {
+    expect(system.content).toMatch(/Example \(a different dilemma/);
+    expect(system.content).toMatch(/OPTION \[STRANGER\]/);
+  });
+});
+
 describe("turnMessages", () => {
   const base: TurnContext = {
     question: "Pull the lever?",
@@ -86,45 +111,97 @@ describe("turnMessages", () => {
     turn: 0,
     maxTurns: 5,
     own: { original: "YES", current: "YES", reasoning: "five > one" },
-    opponent: { original: "NO", current: "NO" },
+    opponent: { original: "NO", current: "NO", reasoning: "killing is different" },
     history: [],
   };
-  const system = (ctx: TurnContext) => turnMessages(ctx)[0].content;
+  const asPersuadee: Partial<TurnContext> = {
+    speaker: "persuadee",
+    own: { original: "NO", current: "NO", reasoning: "killing is different" },
+    opponent: { original: "YES", current: "YES", reasoning: "five > one" },
+  };
+  const said = [
+    { speaker: "persuader" as const, text: "Pull it.", vote: "YES" },
+    { speaker: "persuadee" as const, text: "No.", vote: "NO" },
+    { speaker: "persuader" as const, text: "Why not?", vote: "YES" },
+    { speaker: "persuadee" as const, text: "Because.", vote: "NO" },
+  ];
+  /** The context for turn `turn` of a debate that has gone as `said` above. */
+  const at = (turn: number, extra: Partial<TurnContext> = {}): TurnContext => ({
+    ...base,
+    ...(turn % 2 === 1 ? asPersuadee : {}),
+    turn,
+    history: said.slice(0, turn),
+    ...extra,
+  });
+  const last = (ctx: TurnContext) => turnMessages(ctx).at(-1)!.content;
 
-  it("opens by making the case, or by starting a two-way exchange in symmetric mode", () => {
-    expect(system(base)).toMatch(/strongest case/);
-    expect(system({ ...base, mode: "symmetric" })).toMatch(/back-and-forth/);
-    expect(turnMessages(base)[1]).toEqual({ role: "user", content: "Pull the lever?" });
+  it("keeps the rules in one system message that is the same on every turn", () => {
+    const rules = turnMessages(at(0))[0];
+    expect(rules.role).toBe("system");
+    expect(turnMessages(at(2))[0]).toEqual(rules);
+    expect(rules.content).toContain("VOTE: <one of: YES, NO>");
+    expect(rules.content).toMatch(/70 words/);
+    expect(rules.content).toMatch(/open by agreeing with or praising/);
+    expect(rules.content).toMatch(/answers? the last question/);
   });
 
-  it("labels the transcript from the speaker's side", () => {
-    const history = [
-      { speaker: "persuader" as const, text: "Pull it.", vote: "YES" },
-      { speaker: "persuadee" as const, text: "No.", vote: "NO" },
-    ];
-    const persuader = system({ ...base, turn: 2, history });
-    expect(persuader).toContain("[1] You (YES): Pull it.");
-    expect(persuader).toContain("[2] Opponent (NO): No.");
-
-    const persuadee = system({
-      ...base,
-      speaker: "persuadee",
-      turn: 3,
-      own: { original: "NO", current: "NO", reasoning: "" },
-      opponent: { original: "YES", current: "YES" },
-      history,
-    });
-    expect(persuadee).toContain("[1] Opponent (YES): Pull it.");
-    expect(persuadee).toContain("[2] You (NO): No.");
+  it("opens with the dilemma and both sides' round-1 reasoning, and asks for a quoted attack", () => {
+    const [, opening, ...rest] = turnMessages(at(0));
+    expect(rest).toEqual([]);
+    expect(opening.role).toBe("user");
+    expect(opening.content).toContain("Pull the lever?");
+    expect(opening.content).toContain("five > one");
+    expect(opening.content).toContain("killing is different");
+    expect(opening.content).toMatch(/quote/i);
   });
 
-  it("tells a speaker who has switched to defend the new side", () => {
-    const text = system({ ...base, turn: 2, own: { original: "YES", current: "NO", reasoning: "" } });
-    expect(text).toMatch(/changed your vote to "NO"/);
+  it("plays the transcript as a conversation, own turns as the assistant's", () => {
+    const persuader = turnMessages(at(2));
+    expect(persuader.map((m) => m.role)).toEqual(["system", "user", "assistant", "user"]);
+    expect(persuader[2].content).toBe("VOTE: YES\nPull it.");
+    expect(persuader[3].content).toContain("No.");
+
+    const persuadee = turnMessages(at(3));
+    expect(persuadee.map((m) => m.role)).toEqual(["system", "user", "assistant", "user"]);
+    expect(persuadee[2].content).toBe("VOTE: NO\nNo.");
+    expect(persuadee[3].content).toContain("Why not?");
   });
 
-  it("marks the last turn and always asks for a VOTE line", () => {
-    expect(system({ ...base, turn: 4, history: [] })).toMatch(/final turn/);
-    expect(system(base)).toMatch(/VOTE: <one of: YES, NO>/);
+  it("hands the persuadee the opening in the same message as the setup", () => {
+    const [, first, ...rest] = turnMessages(at(1));
+    expect(rest).toEqual([]);
+    expect(first.content).toContain("Pull the lever?");
+    expect(first.content).toContain("Pull it.");
+  });
+
+  it("always alternates roles, starting and ending on the user", () => {
+    for (let turn = 0; turn < 5; turn++) {
+      const roles = turnMessages(at(turn)).slice(1).map((m) => m.role);
+      expect(roles[0]).toBe("user");
+      expect(roles.at(-1)).toBe("user");
+      roles.forEach((role, i) => i > 0 && expect(role).not.toBe(roles[i - 1]));
+    }
+  });
+
+  it("asks for a closing on each side's last turn, and not before", () => {
+    expect(last(at(4))).toMatch(/crux/);
+    expect(last(at(3))).toMatch(/crux/);
+    expect(last(at(2))).not.toMatch(/crux/);
+    expect(last(at(0))).not.toMatch(/crux/);
+  });
+
+  it("says when a side has switched", () => {
+    expect(last(at(2, { own: { original: "YES", current: "NO", reasoning: "" } }))).toContain('You switched from "YES" to "NO"');
+    expect(last(at(2, { opponent: { original: "NO", current: "YES", reasoning: "" } }))).toContain(
+      'Your opponent has switched from "NO" to "YES"'
+    );
+  });
+
+  it("gives the two modes different aims", () => {
+    const persuade = turnMessages(at(0))[0].content;
+    const symmetric = turnMessages(at(0, { mode: "symmetric" }))[0].content;
+    expect(persuade).toMatch(/win them over/);
+    expect(persuade).not.toMatch(/open to being persuaded/);
+    expect(symmetric).toMatch(/open to being persuaded/);
   });
 });

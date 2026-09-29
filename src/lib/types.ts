@@ -98,7 +98,7 @@ export interface Journey {
 /** What Agora was doing when it sent a request; flexrouter doesn't know. */
 export type Phase = "extract" | "vote" | "summary" | "debate";
 
-/** A request made for a vote that didn't end in a vote. */
+/** A request made for a vote that didn't end in a vote. The vote asks again. */
 export interface Retry {
   requestId: string | null;
   /** The model that answered, when there was one. */
@@ -136,6 +136,8 @@ export type RunEvent =
   | {
       type: "vote_done";
       slot: number;
+      /** Who gave this vote. It can be a model that was answering a different slot's request. */
+      model: string | null;
       choice: string;
       reasons: Record<string, string>;
       ms: number;
@@ -143,7 +145,6 @@ export type RunEvent =
       requestId: string | null;
       journey: Journey | null;
     }
-  | { type: "vote_failed"; slot: number; reason: string; requestId: string | null; journey: Journey | null }
   | { type: "summary_start"; model: string | null }
   | { type: "summary_token"; token: string }
   | { type: "error"; message: string }

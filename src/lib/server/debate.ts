@@ -11,6 +11,8 @@ export interface DebateInput {
   pairs: DebatePair[];
   mode: DebateMode;
   runId: string;
+  /** The run's temperature, for every turn. */
+  temperature: number;
 }
 
 export interface DebateDeps {
@@ -55,10 +57,10 @@ export async function runDebate(input: DebateInput, deps: DebateDeps): Promise<v
             turn,
             maxTurns: MAX_TURNS,
             own: { original: pair[speaker].choice, current: votes[speaker], reasoning: pair[speaker].reasoning },
-            opponent: { original: pair[other].choice, current: votes[other] },
+            opponent: { original: pair[other].choice, current: votes[other], reasoning: pair[other].reasoning },
             history,
           }),
-          temperature: 0.7,
+          temperature: input.temperature,
           client,
           signal,
           onToken: (token) => {
@@ -75,15 +77,17 @@ export async function runDebate(input: DebateInput, deps: DebateDeps): Promise<v
       }
       if (requestId) emit({ type: "request", id: requestId, phase: "debate" });
 
+      // The opening turn answers nothing, so there is nothing yet to change a mind.
       const parsed = parseTurn(text, votes[speaker], choices);
-      votes[speaker] = parsed.vote;
-      history.push({ speaker, text: parsed.text, vote: parsed.vote });
+      const vote = turn === 0 ? votes[speaker] : parsed.vote;
+      votes[speaker] = vote;
+      history.push({ speaker, text: parsed.text, vote });
       emit({
         type: "turn_done",
         pair: i,
         turn,
         text: parsed.text || "(no reply: the model failed)",
-        vote: parsed.vote,
+        vote,
         requestId,
       });
 

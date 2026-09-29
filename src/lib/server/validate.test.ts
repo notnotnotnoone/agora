@@ -5,8 +5,20 @@ describe("parseRunBody", () => {
   it("accepts a question and a vote count", () => {
     expect(parseRunBody({ question: "  Pull?  ", votes: 5, runId: "mf3k2-abc" })).toEqual({
       ok: true,
-      value: { question: "Pull?", votes: 5, runId: "mf3k2-abc" },
+      value: { question: "Pull?", votes: 5, runId: "mf3k2-abc", temperature: 0.7 },
     });
+  });
+
+  it("takes a temperature from 0 to 1.5, and defaults it when there isn't one", () => {
+    const body = { question: "Pull?", votes: 5, runId: "r1" };
+    expect(parseRunBody({ ...body, temperature: 1.2 })).toMatchObject({ ok: true, value: { temperature: 1.2 } });
+    expect(parseRunBody({ ...body, temperature: 0 })).toMatchObject({ ok: true, value: { temperature: 0 } });
+    expect(parseRunBody({ ...body, temperature: 1.5 })).toMatchObject({ ok: true, value: { temperature: 1.5 } });
+    expect(parseRunBody(body)).toMatchObject({ ok: true, value: { temperature: 0.7 } });
+  });
+
+  it.each([[-0.1], [1.6], ["0.7"], [null]])("rejects a temperature of %j", (temperature) => {
+    expect(parseRunBody({ question: "Pull?", votes: 5, runId: "r1", temperature }).ok).toBe(false);
   });
 
   it.each([
@@ -45,6 +57,13 @@ describe("parseDebateBody", () => {
 
   it("needs the run it belongs to", () => {
     expect(parseDebateBody({ ...good, runId: undefined }).ok).toBe(false);
+  });
+
+  it("takes the run's temperature, defaulting it and rejecting one out of range", () => {
+    expect(parseDebateBody(good)).toMatchObject({ value: { temperature: 0.7 } });
+    expect(parseDebateBody({ ...good, temperature: 1.1 })).toMatchObject({ ok: true, value: { temperature: 1.1 } });
+    expect(parseDebateBody({ ...good, temperature: 2 }).ok).toBe(false);
+    expect(parseDebateBody({ ...good, temperature: "hot" }).ok).toBe(false);
   });
 
   it("rejects a choice that isn't one of the options", () => {

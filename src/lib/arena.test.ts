@@ -9,7 +9,7 @@ function play(actions: Action[], from: ArenaState = initialState): ArenaState {
   return actions.reduce(arenaReducer, from);
 }
 
-const start: Action = { type: "start", runId: "r1", at: 1, question: "Pull?", votes: 2 };
+const start: Action = { type: "start", runId: "r1", at: 1, question: "Pull?", votes: 2, temperature: 0.7 };
 
 const journey = (id: string, ...steps: JourneyStep[]): Journey => ({
   id,
@@ -57,6 +57,7 @@ describe("arenaReducer", () => {
         {
           type: "vote_done",
           slot: 0,
+          model: "a/1",
           choice: "YES",
           reasons: { YES: "r" },
           ms: 5,
@@ -89,6 +90,59 @@ describe("arenaReducer", () => {
     ]);
     expect(state.votes).toHaveLength(1);
     expect(state.votes[0]).toMatchObject({ model: null, text: "", status: "streaming", retries: [retry] });
+  });
+
+  it("a retry from a model the card isn't showing leaves the card alone", () => {
+    const retry = { requestId: "req_2", model: "b/1", reason: "stream reset", journey: null };
+    const state = play([
+      start,
+      ...run(
+        { type: "vote_start", slot: 0 },
+        { type: "vote_model", slot: 0, model: "a/1" },
+        { type: "vote_token", slot: 0, token: "OPT" },
+        { type: "vote_retry", slot: 0, retry }
+      ),
+    ]);
+    expect(state.votes[0]).toMatchObject({ model: "a/1", text: "OPT", status: "streaming", retries: [retry] });
+  });
+
+  it("a vote filled by another vote's response names the model that gave it", () => {
+    const state = play([
+      start,
+      ...run(
+        { type: "vote_start", slot: 0 },
+        { type: "vote_start", slot: 1 },
+        { type: "vote_model", slot: 1, model: "c/1" },
+        { type: "vote_token", slot: 1, token: "OPT" },
+        {
+          type: "vote_done",
+          slot: 1,
+          model: "b/1",
+          choice: "NO",
+          reasons: { NO: "r" },
+          ms: 5,
+          usage: { in: 1, out: 2 },
+          requestId: "req_7",
+          journey: journey("req_7"),
+        }
+      ),
+    ]);
+    expect(state.votes[1]).toMatchObject({ model: "b/1", status: "done", choice: "NO", requestId: "req_7" });
+  });
+
+  it("keeps only the latest few retries of a vote that keeps failing", () => {
+    const retries = Array.from({ length: 30 }, (_, i) => ({
+      requestId: `req_${i}`,
+      model: null,
+      reason: "busy",
+      journey: null,
+    }));
+    const state = play([
+      start,
+      ...run({ type: "vote_start", slot: 0 }, ...retries.map((retry) => ({ type: "vote_retry" as const, slot: 0, retry }))),
+    ]);
+    expect(state.votes[0].retries).toHaveLength(20);
+    expect(state.votes[0].retries.at(-1)?.requestId).toBe("req_29");
   });
 
   it("marks in-flight votes failed when stopped", () => {
@@ -154,6 +208,21 @@ describe("arenaReducer", () => {
     expect(loaded).toMatchObject({ fromHistory: true, phase: "done", question: "Pull?", phases: { req_1: "vote" } });
     expect(loaded.debate).toMatchObject({ mode: "persuade", running: false });
     expect(loaded.debate?.exchanges[0].verdict).toEqual(verdict);
+  });
+
+  it("keeps the run's temperature, through history, for the debate to reuse", () => {
+    const hot = play([{ ...start, temperature: 1.1 }, ...run({ type: "done" })]);
+    expect(hot.temperature).toBe(1.1);
+
+    const saved = toSavedRun(hot)!;
+    expect(saved.temperature).toBe(1.1);
+    expect(play([{ type: "load", run: saved }]).temperature).toBe(1.1);
+  });
+
+  it("uses the default temperature for a run saved before there was one", () => {
+    const saved = toSavedRun(play([start, ...run({ type: "done" })]))!;
+    delete saved.temperature;
+    expect(play([{ type: "load", run: saved }]).temperature).toBe(0.7);
   });
 });
 

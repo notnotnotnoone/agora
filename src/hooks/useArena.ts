@@ -39,14 +39,14 @@ export function useArena() {
   useEffect(() => cancel, [cancel]);
 
   const start = useCallback(
-    async (question: string, votes: number) => {
+    async (question: string, votes: number, temperature: number) => {
       cancel();
       const ctrl = new AbortController();
       abortRef.current = ctrl;
       const runId = newRunId();
-      dispatch({ type: "start", runId, at: Date.now(), question, votes });
+      dispatch({ type: "start", runId, at: Date.now(), question, votes, temperature });
       try {
-        await postStream<RunEvent>("/api/run", { question, votes, runId }, ctrl.signal, (event) =>
+        await postStream<RunEvent>("/api/run", { question, votes, runId, temperature }, ctrl.signal, (event) =>
           dispatch({ type: "run", event })
         );
       } catch (err) {
@@ -73,7 +73,7 @@ export function useArena() {
     try {
       await postStream<DebateEvent>(
         "/api/debate",
-        { question: state.question, choices: state.choices, pairs, mode, runId: state.runId },
+        { question: state.question, choices: state.choices, pairs, mode, runId: state.runId, temperature: state.temperature },
         ctrl.signal,
         (event) => dispatch({ type: "debate", event })
       );
@@ -81,7 +81,7 @@ export function useArena() {
       if (!isAbort(err)) dispatch({ type: "debate_fail", message: err instanceof Error ? err.message : String(err) });
     }
     },
-    [cancel, state.votes, state.question, state.choices, state.runId]
+    [cancel, state.votes, state.question, state.choices, state.runId, state.temperature]
   );
 
   const load = useCallback(

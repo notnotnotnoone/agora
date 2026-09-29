@@ -1,4 +1,5 @@
 import type { SavedRun } from "./history";
+import { DEFAULT_TEMPERATURE } from "./temperature";
 import type {
   DebateEvent,
   DebateMode,
@@ -52,6 +53,8 @@ export interface ArenaState {
   at: number;
   question: string;
   requested: number;
+  /** What the votes were cast at; the debate reuses it. */
+  temperature: number;
   models: Model[];
   choices: string[];
   votes: Vote[];
@@ -63,7 +66,7 @@ export interface ArenaState {
 }
 
 export type Action =
-  | { type: "start"; runId: string; at: number; question: string; votes: number }
+  | { type: "start"; runId: string; at: number; question: string; votes: number; temperature: number }
   | { type: "run"; event: RunEvent }
   | { type: "stop" }
   | { type: "fail"; message: string }
@@ -80,6 +83,7 @@ export const initialState: ArenaState = {
   at: 0,
   question: "",
   requested: 0,
+  temperature: DEFAULT_TEMPERATURE,
   models: [],
   choices: [],
   votes: [],
@@ -102,6 +106,9 @@ function updateExchange(debate: DebateState, pair: number, change: (e: Exchange)
 function updateTurn(e: Exchange, turn: number, change: (t: DebateTurn) => DebateTurn): Exchange {
   return { ...e, turns: e.turns.map((t, i) => (i === turn ? change(t) : t)) };
 }
+
+/** A vote that keeps failing keeps trying; the card only holds the latest tries. */
+const MAX_RETRIES_KEPT = 20;
 
 const newVote = (slot: number): Vote => ({
   slot,
@@ -132,12 +139,12 @@ function runEvent(state: ArenaState, event: RunEvent): ArenaState {
     case "vote_retry":
       return {
         ...state,
-        votes: updateVote(state.votes, event.slot, (v) => ({
-          ...v,
-          model: null,
-          text: "",
-          retries: [...v.retries, event.retry],
-        })),
+        votes: updateVote(state.votes, event.slot, (v) => {
+          const retries = [...v.retries, event.retry].slice(-MAX_RETRIES_KEPT);
+          // A vote can have two models answering at once; only the failure of
+          // the one on show starts the card over.
+          return v.model === event.retry.model ? { ...v, model: null, text: "", retries } : { ...v, retries };
+        }),
       };
     case "vote_done":
       return {
@@ -145,22 +152,11 @@ function runEvent(state: ArenaState, event: RunEvent): ArenaState {
         votes: updateVote(state.votes, event.slot, (v) => ({
           ...v,
           status: "done",
+          model: event.model ?? v.model,
           choice: event.choice,
           reasons: event.reasons,
           ms: event.ms,
           usage: event.usage,
-          requestId: event.requestId,
-          journey: event.journey,
-        })),
-      };
-    case "vote_failed":
-      return {
-        ...state,
-        votes: updateVote(state.votes, event.slot, (v) => ({
-          ...v,
-          status: "failed",
-          text: "",
-          error: event.reason,
           requestId: event.requestId,
           journey: event.journey,
         })),
@@ -220,6 +216,7 @@ export function arenaReducer(state: ArenaState, action: Action): ArenaState {
         phase: "extracting",
         question: action.question,
         requested: action.votes,
+        temperature: action.temperature,
       };
     case "run":
       return runEvent(state, action.event);
@@ -260,6 +257,7 @@ export function arenaReducer(state: ArenaState, action: Action): ArenaState {
         at: run.at,
         question: run.question,
         requested: run.votes.length,
+        temperature: run.temperature ?? DEFAULT_TEMPERATURE,
         models: run.models,
         choices: run.choices,
         votes: run.votes,
@@ -278,6 +276,7 @@ export function toSavedRun(state: ArenaState): SavedRun | null {
     id: state.runId,
     at: state.at,
     question: state.question,
+    temperature: state.temperature,
     choices: state.choices,
     models: state.models,
     votes: state.votes.filter((v) => v.status === "done"),

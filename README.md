@@ -22,8 +22,17 @@ and failing over when one runs dry.
    asked through a flexrouter *bucket*, so flexrouter chooses the model and fails over on its own.
 2. **Polls the crowd.** Every vote asks the same bucket, and flexrouter picks the model and
    fails over on its own. Each vote tells flexrouter to leave out the models that have already
-   voted (the `X-Flexrouter-Exclude` header), so no model votes twice. The card shows what
-   flexrouter went through to get the vote, read from its trace: `✕ llama-3.1-8b → ● qwen-3-32b`.
+   voted (the `X-Flexrouter-Exclude` header), so no model votes twice, until every model has
+   voted; after that a model may vote again. The card shows what flexrouter went through to get
+   the vote, read from its trace: `✕ llama-3.1-8b → ● qwen-3-32b`. Its **Reasoning** fold shows
+   what the model said, live while it answers and then for every option.
+   - **Two responses per vote.** When there are models to spare, each vote asks two of them at
+     once. The first answer gives the vote. A slower one isn't thrown away: it fills a vote that
+     is still loading, or the next empty one. Once every vote has an answer, whatever is still
+     on its way is dropped.
+   - **Errors don't end a vote.** If flexrouter can't answer, a model dies mid-answer, or its
+     answer isn't one of the options, the vote asks again, backing off up to 15 seconds between
+     tries, until it has an answer or you press Stop.
 3. **Summarizes.** The bucket writes a TL;DR, streamed live.
 4. **Round 2.** Each minority voter faces a majority voter, for up to 5 turns, each ending with
    where the speaker now stands. In *persuade* mode the majority voter tries to win the other

@@ -7,6 +7,8 @@ export interface SavedRun {
   id: string;
   at: number;
   question: string;
+  /** Absent on runs saved before it could be chosen. */
+  temperature?: number;
   choices: string[];
   models: Model[];
   votes: Vote[];

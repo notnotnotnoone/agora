@@ -1,7 +1,8 @@
 import type { DebateMode, DebatePair } from "../types";
 import { MAX_PAIRS } from "../debate";
 import { MAX_CHOICES, MIN_CHOICES } from "../prompts";
-import { MAX_VOTES } from "./run";
+import { DEFAULT_TEMPERATURE, isTemperature, MAX_TEMPERATURE, MIN_TEMPERATURE } from "../temperature";
+import { MAX_VOTES } from "../limits";
 
 // Request bodies come from the browser; check shape and size before any of
 // it reaches a prompt.
@@ -26,7 +27,14 @@ function question(v: unknown): string | null {
   return isText(v, MAX_QUESTION) && v.trim() ? v.trim() : null;
 }
 
-export function parseRunBody(body: unknown): Result<{ question: string; votes: number; runId: string }> {
+const TEMPERATURE_ERROR = `temperature must be a number from ${MIN_TEMPERATURE} to ${MAX_TEMPERATURE}`;
+
+/** An absent temperature is the default; a present one has to be in range. */
+const temperature = (v: unknown): number | null => (v === undefined ? DEFAULT_TEMPERATURE : isTemperature(v) ? v : null);
+
+export function parseRunBody(
+  body: unknown
+): Result<{ question: string; votes: number; runId: string; temperature: number }> {
   if (!isRecord(body)) return { ok: false, error: "Expected a JSON object" };
   const q = question(body.question);
   if (!q) return { ok: false, error: `question must be 1-${MAX_QUESTION} characters` };
@@ -35,7 +43,9 @@ export function parseRunBody(body: unknown): Result<{ question: string; votes: n
     return { ok: false, error: `votes must be a whole number from 1 to ${MAX_VOTES}` };
   }
   if (!isRunId(body.runId)) return { ok: false, error: "runId must be 1-40 letters, digits or dashes" };
-  return { ok: true, value: { question: q, votes, runId: body.runId } };
+  const temp = temperature(body.temperature);
+  if (temp === null) return { ok: false, error: TEMPERATURE_ERROR };
+  return { ok: true, value: { question: q, votes, runId: body.runId, temperature: temp } };
 }
 
 function side(v: unknown, choices: string[]): v is DebatePair["persuader"] {
@@ -51,7 +61,14 @@ function side(v: unknown, choices: string[]): v is DebatePair["persuader"] {
 
 export function parseDebateBody(
   body: unknown
-): Result<{ question: string; choices: string[]; pairs: DebatePair[]; mode: DebateMode; runId: string }> {
+): Result<{
+  question: string;
+  choices: string[];
+  pairs: DebatePair[];
+  mode: DebateMode;
+  runId: string;
+  temperature: number;
+}> {
   if (!isRecord(body)) return { ok: false, error: "Expected a JSON object" };
   const q = question(body.question);
   if (!q) return { ok: false, error: `question must be 1-${MAX_QUESTION} characters` };
@@ -75,8 +92,17 @@ export function parseDebateBody(
   const mode = body.mode ?? "persuade";
   if (!MODES.includes(mode as DebateMode)) return { ok: false, error: `mode must be one of: ${MODES.join(", ")}` };
   if (!isRunId(body.runId)) return { ok: false, error: "runId must be 1-40 letters, digits or dashes" };
+  const temp = temperature(body.temperature);
+  if (temp === null) return { ok: false, error: TEMPERATURE_ERROR };
   return {
     ok: true,
-    value: { question: q, choices: choices as string[], pairs: pairs as DebatePair[], mode: mode as DebateMode, runId: body.runId },
+    value: {
+      question: q,
+      choices: choices as string[],
+      pairs: pairs as DebatePair[],
+      mode: mode as DebateMode,
+      runId: body.runId,
+      temperature: temp,
+    },
   };
 }

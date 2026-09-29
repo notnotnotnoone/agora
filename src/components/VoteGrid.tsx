@@ -32,10 +32,36 @@ function Chain({ vote }: { vote: Vote }) {
   );
 }
 
-function VoteCard({ vote, choices }: { vote: Vote; choices: string[] }) {
-  const reason = vote.choice ? vote.reasons[vote.choice] : "";
-  const tail = vote.text.length > 320 ? `…${vote.text.slice(-320)}` : vote.text;
+/**
+ * The model's reasoning, folded away: live while it's still answering, then
+ * the reason it gave for every option, the one it picked first. One element
+ * for the whole life of the card, so it stays open (or closed) as the vote
+ * finishes.
+ */
+function Reasoning({ vote, choices }: { vote: Vote; choices: string[] }) {
+  const done = vote.status === "done";
+  if (!done && !(vote.status === "streaming" && vote.model)) return null;
+  const ordered = vote.choice ? [vote.choice, ...choices.filter((c) => c !== vote.choice)] : choices;
+  return (
+    <details className="reasoning">
+      <summary>Reasoning</summary>
+      {done ? (
+        <ul className="reasons">
+          {ordered.map((c) => (
+            <li key={c} className={c === vote.choice ? "picked" : undefined}>
+              <b>{c}</b>
+              {vote.reasons[c] || <span className="dim">no reason given</span>}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="reasoning-live cursor">{vote.text}</p>
+      )}
+    </details>
+  );
+}
 
+function VoteCard({ vote, choices }: { vote: Vote; choices: string[] }) {
   return (
     <article className={`vote ${vote.status}`}>
       <div className="vote-head">
@@ -48,27 +74,13 @@ function VoteCard({ vote, choices }: { vote: Vote; choices: string[] }) {
         {vote.status === "failed" && <Tag tone="bad">no vote</Tag>}
       </div>
       <Chain vote={vote} />
-      {vote.status === "streaming" && vote.model && <p className="vote-text cursor">{tail}</p>}
       {vote.status === "failed" && vote.error && <p className="vote-text dim">{vote.error}</p>}
-      {vote.status === "done" && reason && <p className="vote-text">{reason}</p>}
+      <Reasoning vote={vote} choices={choices} />
       {vote.status === "done" && (
-        <>
-          <details>
-            <summary>Every option</summary>
-            <ul className="reasons">
-              {choices.map((c) => (
-                <li key={c}>
-                  <b>{c}</b>
-                  {vote.reasons[c] || <span className="dim">no reason given</span>}
-                </li>
-              ))}
-            </ul>
-          </details>
-          <div className="vote-foot">
-            {vote.ms !== undefined && <span className="n">{ms(vote.ms)}</span>}
-            {vote.usage && <span className="n">{num(vote.usage.in + vote.usage.out)} tok</span>}
-          </div>
-        </>
+        <div className="vote-foot">
+          {vote.ms !== undefined && <span className="n">{ms(vote.ms)}</span>}
+          {vote.usage && <span className="n">{num(vote.usage.in + vote.usage.out)} tok</span>}
+        </div>
       )}
     </article>
   );
@@ -77,7 +89,7 @@ function VoteCard({ vote, choices }: { vote: Vote; choices: string[] }) {
 export function VoteGrid({ state }: { state: ArenaState }) {
   if (state.votes.length === 0) return null;
   return (
-    <Box title="Votes" sub="each from a different model, picked by flexrouter" flush>
+    <Box title="Votes" sub="one model each, picked by flexrouter; a model repeats only once none is left" flush>
       <div className="vote-grid">
         {state.votes.map((v) => (
           <VoteCard key={v.slot} vote={v} choices={state.choices} />

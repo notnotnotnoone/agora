@@ -8,10 +8,10 @@ const pair = {
   persuadee: { model: "b/1", choice: "NO", reasoning: "don't kill" },
 };
 
-async function debate(chat: ChatFn, mode: DebateMode = "persuade") {
+async function debate(chat: ChatFn, mode: DebateMode = "persuade", temperature = 0.7) {
   const events: DebateEvent[] = [];
   await runDebate(
-    { question: "Pull?", choices: ["YES", "NO"], pairs: [pair], mode, runId: "r1" },
+    { question: "Pull?", choices: ["YES", "NO"], pairs: [pair], mode, runId: "r1", temperature },
     { chat, emit: (e) => events.push(e), signal: new AbortController().signal }
   );
   return events;
@@ -57,6 +57,30 @@ describe("runDebate", () => {
       persuader: { finalChoice: "YES", flipped: false },
       persuadee: { finalChoice: "NO", flipped: false },
     });
+  });
+
+  it("plays every turn at the temperature asked for", async () => {
+    const { chat, asked } = scripted({
+      "a/1": ["Pull it.\nVOTE: YES", "Still.\nVOTE: YES", "Last.\nVOTE: YES"],
+      "b/1": ["No.\nVOTE: NO", "Still no.\nVOTE: NO"],
+    });
+    await debate(chat, "persuade", 1.1);
+    expect(asked.map((r) => r.temperature)).toEqual([1.1, 1.1, 1.1, 1.1, 1.1]);
+  });
+
+  it("shows each side what the other said in round 1", async () => {
+    const { chat, asked } = scripted({ "a/1": ["Pull it.\nVOTE: YES"], "b/1": ["No.\nVOTE: YES"] });
+    await debate(chat);
+    const said = (i: number) => asked[i].messages.map((m) => m.content).join("\n");
+    expect(said(0)).toContain("don't kill");
+    expect(said(1)).toContain("five > one");
+  });
+
+  it("ignores a vote change on the opening turn, when there is nothing yet to react to", async () => {
+    const { chat } = scripted({ "a/1": ["Pull it.\nVOTE: NO"], "b/1": ["No.\nVOTE: NO"] });
+    const events = await debate(chat, "symmetric");
+    expect(of(events, "turn_done")[0]).toMatchObject({ text: "Pull it.", vote: "YES" });
+    expect(of(events, "verdict")[0]).toMatchObject({ persuader: { finalChoice: "YES", flipped: false } });
   });
 
   it("ends early once both sides hold the same vote", async () => {

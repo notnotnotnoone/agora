@@ -9,11 +9,13 @@ interface DilemmaInputProps {
   running: boolean;
   targetCount: number;
   round2Enabled: boolean;
+  round2Symmetric: boolean;
   onQuestionChange: (q: string) => void;
   onTargetCountChange: (n: number) => void;
   onShuffle: () => void;
   onRun: () => void;
   onRound2Toggle: (enabled: boolean) => void;
+  onRound2SymmetricToggle: (enabled: boolean) => void;
 }
 
 export function DilemmaInput({
@@ -21,11 +23,13 @@ export function DilemmaInput({
   running,
   targetCount,
   round2Enabled,
+  round2Symmetric,
   onQuestionChange,
   onTargetCountChange,
   onShuffle,
   onRun,
   onRound2Toggle,
+  onRound2SymmetricToggle,
 }: DilemmaInputProps) {
   const targetValid = targetCount >= 1 && targetCount <= 200;
 
@@ -63,7 +67,7 @@ export function DilemmaInput({
           </Button>
         </div>
       </div>
-      <div className="flex items-center gap-4">
+      <div className="flex items-center gap-4 flex-wrap">
         <div className="flex items-center gap-2">
           <label className="text-xs text-muted-foreground whitespace-nowrap">
             Target answers
@@ -96,6 +100,29 @@ export function DilemmaInput({
             />
           </button>
         </div>
+        {round2Enabled && (
+          <div className="flex items-center gap-2">
+            <label className="text-xs text-muted-foreground whitespace-nowrap">
+              Symmetric
+              <span className="ml-1 text-[10px] opacity-50">experimental</span>
+            </label>
+            <button
+              role="switch"
+              aria-checked={round2Symmetric}
+              onClick={() => onRound2SymmetricToggle(!round2Symmetric)}
+              disabled={running}
+              className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors focus:outline-none disabled:opacity-50 ${
+                round2Symmetric ? "bg-blue-500" : "bg-muted-foreground/30"
+              }`}
+            >
+              <span
+                className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                  round2Symmetric ? "translate-x-4" : "translate-x-1"
+                }`}
+              />
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

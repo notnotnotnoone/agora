@@ -1,97 +1,47 @@
 import { loadModels } from "@/lib/config-loader";
-import { buildHeaders, encodeSSE } from "@/lib/llm";
+import { encodeSSE, streamChat } from "@/lib/llm";
+import { isDegenerate, parseVote } from "@/lib/parse";
+import { round1System } from "@/lib/prompts";
 import type { ModelConfig, RunEvent } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
-function buildSystemPrompt(choices: string[]): string {
-  const list = choices.join(", ");
-  const optionLines = choices.map((c) => `OPTION [${c}]: <specific reason why you would or would not choose this option>`).join("\n");
-  return `You are answering a moral dilemma question. Think through every available option carefully.
+const TINY_MODEL_INTELLIGENCE = 3;
+const RATE_LIMIT_COOLDOWN_MS = 30_000;
 
-You MUST format your response EXACTLY as follows — one OPTION block per choice, then ANSWER:
-
-${optionLines}
-ANSWER: <one of: ${list}>
-
-Rules:
-- You MUST write an OPTION block for EVERY option listed above. Do not skip any.
-- Each OPTION block must give a specific, concrete reason — not vague platitudes like "this seems right". Explain the actual moral reasoning for choosing or rejecting that option.
-- The ANSWER line must contain exactly one of the listed options verbatim: ${list}.`;
-}
-
-function parseResponse(
-  text: string,
-  choices: string[]
-): { vote: string | null; optionReasons: Record<string, string> } {
-  const answerMatch = text.match(/ANSWER:[ \t]*(.+?)[\r\n]*$/im);
-  const rawAnswer = answerMatch ? answerMatch[1].trim() : null;
-  const vote = rawAnswer
-    ? (choices.find((c) => c.toLowerCase() === rawAnswer.toLowerCase()) ?? null)
-    : null;
-
-  const optionReasons: Record<string, string> = {};
-  for (const choice of choices) {
-    const escaped = choice.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const pattern = new RegExp(`OPTION\\s*\\[${escaped}\\]:\\s*([\\s\\S]*?)(?=\\nOPTION\\s*\\[|\\n+ANSWER:|(?:\\n|$))`, "i");
-    const match = text.match(pattern);
-    optionReasons[choice] = match ? match[1].trim() : "";
-  }
-
-  return { vote, optionReasons };
+interface Ballot {
+  vote: string;
+  reasoning: string;
+  optionReasons: Record<string, string>;
 }
 
 async function trySingleRequest(
   model: ModelConfig,
   question: string,
   choices: string[]
-): Promise<{ vote: string; optionReasons: Record<string, string> } | null> {
-  try {
-    const res = await fetch(`${model.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: buildHeaders(model),
-      body: JSON.stringify({
-        model: model.modelName,
-        messages: [
-          { role: "system", content: buildSystemPrompt(choices) },
-          { role: "user", content: question },
-        ],
-        stream: true,
-        temperature: 0.9,
-      }),
-    });
-
-    if (!res.ok || !res.body) return null;
-
-    let fullText = "";
-    const reader = res.body.getReader();
-    const dec = new TextDecoder();
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const chunk = dec.decode(value, { stream: true });
-      for (const line of chunk.split("\n")) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("data:")) continue;
-        const jsonStr = trimmed.slice(5).trim();
-        if (jsonStr === "[DONE]") break;
-        try {
-          const parsed = JSON.parse(jsonStr);
-          const token: string = parsed?.choices?.[0]?.delta?.content ?? "";
-          if (token) fullText += token;
-        } catch {
-          // skip malformed lines
-        }
-      }
+): Promise<{ ballot: Ballot | null; error?: string }> {
+  const tiny = model.intelligence <= TINY_MODEL_INTELLIGENCE;
+  const result = await streamChat(
+    model,
+    [
+      { role: "system", content: round1System(choices) },
+      { role: "user", content: question },
+    ],
+    {
+      // Small models fall apart at high temperature; big ones need it for vote diversity.
+      temperature: tiny ? 0.5 : 0.85,
+      // Reasoning models spend max_tokens on hidden thinking too, so don't starve them.
+      maxTokens: tiny ? 350 : 1200,
     }
+  );
+  if (!result.ok) return { ballot: null, error: result.error };
 
-    const { vote, optionReasons } = parseResponse(fullText, choices);
-    if (!vote) return null;
-    return { vote, optionReasons };
-  } catch {
-    return null;
-  }
+  const { vote, reasoning, optionReasons } = parseVote(result.text, choices);
+  if (!vote) return { ballot: null, error: "no parsable ANSWER" };
+
+  const why = reasoning || optionReasons[vote] || "";
+  if (isDegenerate(why || result.text)) return { ballot: null, error: "degenerate output" };
+  return { ballot: { vote, reasoning: why, optionReasons } };
 }
 
 export async function POST(req: Request) {
@@ -111,6 +61,31 @@ export async function POST(req: Request) {
   let slotSeq = 0;
   let totalAttempts = 0;
   let closed = false;
+
+  // Models that will never work this run (bad key, removed model) or are rate-limited right now.
+  const dead = new Set<string>();
+  const cooldownUntil = new Map<string, number>();
+
+  function nextModel(): ModelConfig | null {
+    const now = Date.now();
+    for (let i = 0; i < models.length; i++) {
+      const m = models[modelRobin++ % models.length];
+      if (dead.has(m.id)) continue;
+      if ((cooldownUntil.get(m.id) ?? 0) > now) continue;
+      return m;
+    }
+    return null;
+  }
+
+  function noteFailure(model: ModelConfig, error?: string) {
+    const status = error?.match(/^HTTP (\d{3})/)?.[1];
+    if (status === "401" || status === "403" || status === "404" || status === "400") {
+      if (!dead.has(model.id)) console.error(`Agora: dropping ${model.id} for this run (${error})`);
+      dead.add(model.id);
+    } else if (status === "429") {
+      cooldownUntil.set(model.id, Date.now() + RATE_LIMIT_COOLDOWN_MS);
+    }
+  }
 
   const encoder = new TextEncoder();
 
@@ -146,25 +121,34 @@ export async function POST(req: Request) {
 
           for (let retry = 0; retry < MAX_RETRIES; retry++) {
             if (closed) return;
+            const model = nextModel();
+            if (!model) {
+              if (dead.size >= models.length) return; // nothing left that can answer
+              await new Promise((r) => setTimeout(r, 1000)); // everything is cooling down
+              retry--;
+              totalAttempts++;
+              if (totalAttempts >= MAX_TOTAL_ATTEMPTS) return;
+              continue;
+            }
             totalAttempts++;
-            const model = models[modelRobin++ % models.length];
-            const result = await trySingleRequest(model, question, choices);
+            const { ballot, error } = await trySingleRequest(model, question, choices);
 
-            if (result !== null) {
+            if (ballot) {
               validCount++;
               send({ type: "response_start", modelId: model.id, requestIndex: mySlot });
               send({
                 type: "response_done",
                 modelId: model.id,
                 requestIndex: mySlot,
-                vote: result.vote,
-                reasoning: "",
-                optionReasons: result.optionReasons,
+                vote: ballot.vote,
+                reasoning: ballot.reasoning,
+                optionReasons: ballot.optionReasons,
               });
               if (validCount >= targetCount) finish();
               succeeded = true;
               break;
             }
+            noteFailure(model, error);
           }
 
           if (!succeeded) {

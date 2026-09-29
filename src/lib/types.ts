@@ -39,19 +39,28 @@ export interface DebatePair {
   persuadeeReasoning: string;
 }
 
+export interface DebateTurn {
+  speaker: "persuader" | "persuadee";
+  text: string;
+  vote: string;
+  flipped: boolean;
+  done: boolean;
+}
+
 export type DebateEvent =
-  | { type: "pair_start";  pairIndex: number }
-  | { type: "turn_token";  pairIndex: number; turn: "persuader" | "persuadee"; token: string }
-  | { type: "turn_done";   pairIndex: number; turn: "persuader" | "persuadee"; text: string }
-  | { type: "verdict";     pairIndex: number; finalVote: string; flipped: boolean }
+  | { type: "pair_start"; pairIndex: number }
+  | { type: "turn_start"; pairIndex: number; turnIndex: number; speaker: "persuader" | "persuadee" }
+  | { type: "turn_token"; pairIndex: number; turnIndex: number; token: string }
+  | { type: "turn_done"; pairIndex: number; turnIndex: number; text: string; vote: string; flipped: boolean }
+  | { type: "verdict"; pairIndex: number; finalVotePersuader: string; finalVotePersuadee: string; flippedPersuader: boolean; flippedPersuadee: boolean }
   | { type: "all_done" };
 
 export interface PairState {
   started: boolean;
-  persuaderText: string;
-  persuaderDone: boolean;
-  persuadeeText: string;
-  persuadeeDone: boolean;
-  finalVote: string | null;
-  flipped: boolean | null;
+  turns: DebateTurn[];
+  finalVotePersuader: string | null;
+  finalVotePersuadee: string | null;
+  flippedPersuader: boolean | null;
+  flippedPersuadee: boolean | null;
+  done: boolean;
 }

@@ -1,109 +1,23 @@
 import { loadModels } from "@/lib/config-loader";
-import { buildHeaders, encodeSSE } from "@/lib/llm";
+import { encodeSSE, streamChat } from "@/lib/llm";
+import { isDegenerate, lastLabeled, matchChoice, removeLabeled, stripThinking } from "@/lib/parse";
+import { debateMessages, debateSystem, type HistoryEntry } from "@/lib/prompts";
 import type { ModelConfig, DebateEvent, DebatePair } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
+const MAX_TURNS = 5;
 const MAX_PAIRS = 20;
+const TINY_MODEL_INTELLIGENCE = 3;
 
-function buildPersuaderSystem(persuaderVote: string, persuadeeVote: string): string {
-  return `You argued for ${persuaderVote} on this moral dilemma. Your opponent chose ${persuadeeVote}.
-Make your strongest case to change their mind. Be direct, use concrete reasoning, keep it under 200 words.
-You MUST format your response as:
-ARGUMENT: <your persuasion, under 200 words>`;
-}
-
-function buildPersuadeeSystem(
-  persuadeeVote: string,
-  persuaderVote: string,
-  persuadeeReasoning: string,
-  persuaderArgument: string,
+function parseTurnResponse(
+  rawText: string,
+  fallbackVote: string,
   choices: string[]
-): string {
-  return `You originally chose ${persuadeeVote} on this moral dilemma, with this reasoning:
-${persuadeeReasoning}
-
-Your opponent argues for ${persuaderVote}:
-${persuaderArgument}
-
-Respond to their argument honestly. Only change your vote if you find the argument genuinely compelling — don't flip just to be polite, but don't be stubborn either.
-You MUST format your response EXACTLY as:
-RESPONSE: <your reply to their argument>
-ANSWER: <one of: ${choices.join(", ")}>`;
-}
-
-function parseArgument(text: string): string {
-  const match = text.match(/ARGUMENT:\s*([\s\S]*?)$/im);
-  return match ? match[1].trim() : text.trim();
-}
-
-function parsePersuadeeResponse(
-  text: string,
-  choices: string[]
-): { response: string; vote: string | null } {
-  const responseMatch = text.match(/RESPONSE:\s*([\s\S]*?)(?=\nANSWER:|$)/im);
-  const answerMatch = text.match(/ANSWER:\s*(.+?)[\r\n]*$/im);
-  const response = responseMatch ? responseMatch[1].trim() : text.trim();
-  const rawAnswer = answerMatch ? answerMatch[1].trim() : null;
-  const vote = rawAnswer
-    ? (choices.find((c) => c.toLowerCase() === rawAnswer.toLowerCase()) ?? null)
-    : null;
-  return { response, vote };
-}
-
-async function streamLLMCall(
-  model: ModelConfig,
-  systemPrompt: string,
-  userMessage: string,
-  onToken: (token: string) => void
-): Promise<string> {
-  try {
-    const res = await fetch(`${model.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: buildHeaders(model),
-      body: JSON.stringify({
-        model: model.modelName,
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: userMessage },
-        ],
-        stream: true,
-        temperature: 0.9,
-      }),
-    });
-
-    if (!res.ok || !res.body) return "";
-
-    let fullText = "";
-    const reader = res.body.getReader();
-    const dec = new TextDecoder();
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const chunk = dec.decode(value, { stream: true });
-      for (const line of chunk.split("\n")) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("data:")) continue;
-        const jsonStr = trimmed.slice(5).trim();
-        if (jsonStr === "[DONE]") break;
-        try {
-          const parsed = JSON.parse(jsonStr);
-          const token: string = parsed?.choices?.[0]?.delta?.content ?? "";
-          if (token) {
-            fullText += token;
-            onToken(token);
-          }
-        } catch {
-          // skip malformed lines
-        }
-      }
-    }
-
-    return fullText;
-  } catch {
-    return "";
-  }
+): { text: string; vote: string } {
+  const text = stripThinking(rawText);
+  const vote = matchChoice(lastLabeled(text, "VOTE"), choices) ?? fallbackVote;
+  return { text: removeLabeled(text, "VOTE"), vote };
 }
 
 function findModel(models: ModelConfig[], id: string): ModelConfig {
@@ -111,10 +25,11 @@ function findModel(models: ModelConfig[], id: string): ModelConfig {
 }
 
 export async function POST(req: Request) {
-  const { question, choices, pairs: rawPairs } = (await req.json()) as {
+  const { question, choices, pairs: rawPairs, symmetricMode = false } = (await req.json()) as {
     question: string;
     choices: string[];
     pairs: DebatePair[];
+    symmetricMode?: boolean;
   };
 
   const pairs = rawPairs.slice(0, MAX_PAIRS);
@@ -138,38 +53,78 @@ export async function POST(req: Request) {
         send({ type: "pair_start", pairIndex });
 
         const persuaderModel = findModel(models, pair.persuaderId);
-        const persuaderSystem = buildPersuaderSystem(pair.persuaderVote, pair.persuadeeVote);
-        const persuaderFull = await streamLLMCall(
-          persuaderModel,
-          persuaderSystem,
-          question,
-          (token) => send({ type: "turn_token", pairIndex, turn: "persuader", token })
-        );
-        const argument = parseArgument(persuaderFull);
-        send({ type: "turn_done", pairIndex, turn: "persuader", text: argument });
-
-        if (closed) return;
-
         const persuadeeModel = findModel(models, pair.persuadeeId);
-        const persuadeeSystem = buildPersuadeeSystem(
-          pair.persuadeeVote,
-          pair.persuaderVote,
-          pair.persuadeeReasoning,
-          argument,
-          choices
-        );
-        const persuadeeFull = await streamLLMCall(
-          persuadeeModel,
-          persuadeeSystem,
-          question,
-          (token) => send({ type: "turn_token", pairIndex, turn: "persuadee", token })
-        );
-        const { response, vote } = parsePersuadeeResponse(persuadeeFull, choices);
-        send({ type: "turn_done", pairIndex, turn: "persuadee", text: response });
 
-        const finalVote = vote ?? pair.persuadeeVote;
-        const flipped = finalVote.toLowerCase() !== pair.persuadeeVote.toLowerCase();
-        send({ type: "verdict", pairIndex, finalVote, flipped });
+        let persuaderVote = pair.persuaderVote;
+        let persuadeeVote = pair.persuadeeVote;
+        const history: HistoryEntry[] = [];
+
+        for (let turnIndex = 0; turnIndex < MAX_TURNS; turnIndex++) {
+          if (closed) return;
+
+          const isPersuaderTurn = turnIndex % 2 === 0;
+          const speaker: "persuader" | "persuadee" = isPersuaderTurn ? "persuader" : "persuadee";
+          const model = isPersuaderTurn ? persuaderModel : persuadeeModel;
+          const currentVote = isPersuaderTurn ? persuaderVote : persuadeeVote;
+          const originalVote = isPersuaderTurn ? pair.persuaderVote : pair.persuadeeVote;
+          const opponentCurrentVote = isPersuaderTurn ? persuadeeVote : persuaderVote;
+          const opponentOriginalVote = isPersuaderTurn ? pair.persuadeeVote : pair.persuaderVote;
+          const originalReasoning = isPersuaderTurn ? pair.persuaderReasoning : pair.persuadeeReasoning;
+
+          send({ type: "turn_start", pairIndex, turnIndex, speaker });
+
+          const setup = {
+            question,
+            choices,
+            speaker,
+            turnIndex,
+            maxTurns: MAX_TURNS,
+            originalVote,
+            currentVote,
+            opponentOriginalVote,
+            opponentCurrentVote,
+            originalReasoning,
+            symmetricMode,
+            history,
+          };
+          const tiny = model.intelligence <= TINY_MODEL_INTELLIGENCE;
+
+          // One retry for degenerate output (empty, repetition loops). Tokens only stream on the attempt
+          // we keep, so the UI never shows a garbled first try followed by a different second one.
+          let parsed: { text: string; vote: string } | null = null;
+          for (let attempt = 0; attempt < 2 && !parsed; attempt++) {
+            const result = await streamChat(
+              model,
+              [{ role: "system", content: debateSystem(setup) }, ...debateMessages(setup)],
+              {
+                temperature: tiny ? 0.5 : 0.75,
+                maxTokens: tiny ? 250 : 1000,
+                onToken: attempt === 0 ? (token) => send({ type: "turn_token", pairIndex, turnIndex, token }) : undefined,
+              }
+            );
+            if (!result.ok) continue;
+            const candidate = parseTurnResponse(result.text, currentVote, choices);
+            if (!isDegenerate(candidate.text)) parsed = candidate;
+          }
+
+          // A speaker that cannot produce a usable turn ends the debate rather than injecting noise.
+          if (!parsed) break;
+
+          const { text, vote } = parsed;
+          const flipped = vote.toLowerCase() !== originalVote.toLowerCase();
+
+          if (isPersuaderTurn) persuaderVote = vote;
+          else persuadeeVote = vote;
+
+          history.push({ speaker, text, vote });
+          send({ type: "turn_done", pairIndex, turnIndex, text, vote, flipped });
+
+          if (persuaderVote.toLowerCase() === persuadeeVote.toLowerCase()) break;
+        }
+
+        const flippedPersuader = persuaderVote.toLowerCase() !== pair.persuaderVote.toLowerCase();
+        const flippedPersuadee = persuadeeVote.toLowerCase() !== pair.persuadeeVote.toLowerCase();
+        send({ type: "verdict", pairIndex, finalVotePersuader: persuaderVote, finalVotePersuadee: persuadeeVote, flippedPersuader, flippedPersuadee });
       };
 
       await Promise.allSettled(pairs.map((pair, i) => runPair(pair, i)));

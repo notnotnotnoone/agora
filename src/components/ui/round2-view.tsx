@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft } from "lucide-react";
 import { motion } from "framer-motion";
-import type { DebatePair, DebateEvent, ModelConfigPublic, PairState } from "@/lib/types";
+import type { DebatePair, DebateEvent, DebateTurn, ModelConfigPublic, PairState } from "@/lib/types";
 import { DebatePanel } from "./debate-panel";
 
 interface Round2ViewProps {
@@ -11,22 +11,23 @@ interface Round2ViewProps {
   choices: string[];
   pairs: DebatePair[];
   models: ModelConfigPublic[];
+  symmetricMode: boolean;
   onBack: () => void;
 }
 
 function initialPairState(): PairState {
   return {
     started: false,
-    persuaderText: "",
-    persuaderDone: false,
-    persuadeeText: "",
-    persuadeeDone: false,
-    finalVote: null,
-    flipped: null,
+    turns: [],
+    finalVotePersuader: null,
+    finalVotePersuadee: null,
+    flippedPersuader: null,
+    flippedPersuadee: null,
+    done: false,
   };
 }
 
-export function Round2View({ question, choices, pairs, models, onBack }: Round2ViewProps) {
+export function Round2View({ question, choices, pairs, models, symmetricMode, onBack }: Round2ViewProps) {
   const [activeTab, setActiveTab] = useState(0);
   const [pairStates, setPairStates] = useState<PairState[]>(() =>
     pairs.map(() => initialPairState())
@@ -42,7 +43,7 @@ export function Round2View({ question, choices, pairs, models, onBack }: Round2V
         const res = await fetch("/api/debate", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ question, choices, pairs }),
+          body: JSON.stringify({ question, choices, pairs, symmetricMode }),
           signal: ctrl.signal,
         });
 
@@ -70,35 +71,47 @@ export function Round2View({ question, choices, pairs, models, onBack }: Round2V
             }
 
             if (event.type === "pair_start") {
-              const { pairIndex } = event;
               setPairStates((prev) =>
-                prev.map((s, i) => (i === pairIndex ? { ...s, started: true } : s))
+                prev.map((s, i) => (i === event.pairIndex ? { ...s, started: true } : s))
               );
-            } else if (event.type === "turn_token") {
-              const { pairIndex, turn, token } = event;
+            } else if (event.type === "turn_start") {
+              const { pairIndex, speaker } = event;
               setPairStates((prev) =>
                 prev.map((s, i) => {
                   if (i !== pairIndex) return s;
-                  return turn === "persuader"
-                    ? { ...s, persuaderText: s.persuaderText + token }
-                    : { ...s, persuadeeText: s.persuadeeText + token };
+                  const newTurn: DebateTurn = { speaker, text: "", vote: "", flipped: false, done: false };
+                  return { ...s, turns: [...s.turns, newTurn] };
+                })
+              );
+            } else if (event.type === "turn_token") {
+              const { pairIndex, token } = event;
+              setPairStates((prev) =>
+                prev.map((s, i) => {
+                  if (i !== pairIndex) return s;
+                  const turns = s.turns.map((t, ti) =>
+                    ti === s.turns.length - 1 ? { ...t, text: t.text + token } : t
+                  );
+                  return { ...s, turns };
                 })
               );
             } else if (event.type === "turn_done") {
-              const { pairIndex, turn, text } = event;
+              const { pairIndex, text, vote, flipped } = event;
               setPairStates((prev) =>
                 prev.map((s, i) => {
                   if (i !== pairIndex) return s;
-                  return turn === "persuader"
-                    ? { ...s, persuaderText: text || s.persuaderText, persuaderDone: true }
-                    : { ...s, persuadeeText: text || s.persuadeeText, persuadeeDone: true };
+                  const turns = s.turns.map((t, ti) =>
+                    ti === s.turns.length - 1 ? { ...t, text, vote, flipped, done: true } : t
+                  );
+                  return { ...s, turns };
                 })
               );
             } else if (event.type === "verdict") {
-              const { pairIndex, finalVote, flipped } = event;
+              const { pairIndex, finalVotePersuader, finalVotePersuadee, flippedPersuader, flippedPersuadee } = event;
               setPairStates((prev) =>
                 prev.map((s, i) =>
-                  i === pairIndex ? { ...s, finalVote, flipped } : s
+                  i === pairIndex
+                    ? { ...s, finalVotePersuader, finalVotePersuadee, flippedPersuader, flippedPersuadee, done: true }
+                    : s
                 )
               );
             }
@@ -141,7 +154,14 @@ export function Round2View({ question, choices, pairs, models, onBack }: Round2V
 
         {/* Header */}
         <div className="space-y-1">
-          <h1 className="text-2xl font-bold tracking-tight">Round 2 — Debate</h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-2xl font-bold tracking-tight">Round 2 — Debate</h1>
+            {symmetricMode && (
+              <span className="rounded-full border border-blue-300 bg-blue-50 px-2 py-0.5 text-[10px] font-medium text-blue-700">
+                symmetric
+              </span>
+            )}
+          </div>
           <p className="text-sm text-muted-foreground line-clamp-2">{question}</p>
         </div>
 
@@ -149,7 +169,7 @@ export function Round2View({ question, choices, pairs, models, onBack }: Round2V
         {showTabs && (
           <div className="flex gap-1 border-b border-border">
             {pairs.map((_, i) => {
-              const inProgress = pairStates[i].started && !pairStates[i].persuadeeDone;
+              const inProgress = pairStates[i].started && !pairStates[i].done;
               return (
                 <button
                   key={i}

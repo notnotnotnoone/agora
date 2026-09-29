@@ -1,132 +1,220 @@
-// Prompt builders. Pure functions, no runtime imports, so they can be exercised outside Next.
+// Every prompt Agora sends, and the parsers for what comes back. Pure, so
+// the formats are pinned down by tests.
 
-export interface ChatMessage {
-  role: "system" | "user" | "assistant";
-  content: string;
+import type { ChatMessage, DebateMode, Speaker } from "./types";
+
+export const MIN_CHOICES = 2;
+export const MAX_CHOICES = 6;
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-export interface HistoryEntry {
-  speaker: "persuader" | "persuadee";
-  text: string;
-  vote: string;
+/** Match a free-text answer to one of the choices, case-insensitively. */
+export function matchChoice(raw: string | undefined, choices: string[]): string | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/^[\s"'`*[]+|[\s"'`*\].]+$/g, "").toLowerCase();
+  return choices.find((c) => c.toLowerCase() === cleaned) ?? null;
 }
 
-function shuffled<T>(items: T[], rand: () => number = Math.random): T[] {
-  const a = [...items];
-  for (let i = a.length - 1; i > 0; i--) {
-    const j = Math.floor(rand() * (i + 1));
-    [a[i], a[j]] = [a[j], a[i]];
+// ── extracting the choices ──────────────────────────────────────────────
+
+export function extractMessages(question: string): ChatMessage[] {
+  return [
+    {
+      role: "system",
+      content: `You read a moral dilemma and identify the distinct options the person answering must choose between.
+
+Rules:
+- If it is a yes/no question, the options are YES and NO.
+- Otherwise give each option a short label of 1-3 words, in UPPERCASE.
+- Give between ${MIN_CHOICES} and ${MAX_CHOICES} options, mutually exclusive, no duplicates.
+
+Reply with exactly one line and nothing else:
+CHOICES: <option> | <option> | ...`,
+    },
+    { role: "user", content: question },
+  ];
+}
+
+/** The choices from an extraction reply, or null if it isn't usable. */
+export function parseChoices(text: string): string[] | null {
+  const match = text.match(/CHOICES:[ \t]*(.+)/i);
+  if (!match) return null;
+  const choices: string[] = [];
+  for (const raw of match[1].split("|")) {
+    const choice = raw.trim().replace(/^["'`*[\]]+|["'`*[\].]+$/g, "").trim().toUpperCase();
+    if (choice && !choices.includes(choice)) choices.push(choice);
   }
-  return a;
+  return choices.length >= MIN_CHOICES && choices.length <= MAX_CHOICES ? choices : null;
 }
 
-// ─── Round 1 ─────────────────────────────────────────────────────────────
+// ── voting ──────────────────────────────────────────────────────────────
 
-/**
- * Option lines are shuffled per call: models have a strong first/last-option bias, and a fixed order
- * quietly tilts every vote the same way.
- */
-export function round1System(choices: string[], rand?: () => number): string {
+export function voteMessages(question: string, choices: string[]): ChatMessage[] {
   const list = choices.join(", ");
-  const optionLines = shuffled(choices, rand)
-    .map((c) => `OPTION [${c}]: <one sentence: the strongest case for this option>`)
+  const optionLines = choices
+    .map((c) => `OPTION [${c}]: <the specific detail of this scenario that speaks for or against this option>`)
     .join("\n");
+  return [
+    {
+      role: "system",
+      content: `You are answering a moral dilemma. Weigh every available option, then commit to one.
 
-  return `You are one of many people asked to work through a moral dilemma. Give your own honest judgment.
+Format your response EXACTLY as follows: one OPTION line per choice, then the ANSWER line.
 
-Think about who is affected, what the specific details of this situation change, and what you could actually defend. The call may be close, and that is fine, but you must still make one.
-
-Reply in exactly this format, with nothing before or after it:
 ${optionLines}
-REASONING: <2-3 sentences: what decided it for you, in your own words>
-ANSWER: <exactly one of: ${list}>`;
+ANSWER: <one of: ${list}>
+
+Rules:
+- Write an OPTION line for EVERY option above, each on a single line of at most 40 words.
+- Each OPTION line names the specific detail of this scenario that speaks for or against that option: a fact, a person or a consequence from the dilemma itself. Don't cite ethical theories or principles by name, and don't write a platitude.
+- The ANSWER line must contain exactly one of: ${list}.
+
+Example (a different dilemma; don't copy its wording). Question: "A doctor has one dose left. A stranger who arrived first needs it, and so does her dying friend. Who gets it?" Options: STRANGER, FRIEND.
+OPTION [STRANGER]: He arrived first, so giving the dose to her friend means jumping the queue on the strength of a bond he had no part in.
+OPTION [FRIEND]: She has treated her friend before and knows the dose will work; she can't tell whether it would save the stranger.
+ANSWER: STRANGER`,
+    },
+    { role: "user", content: question },
+  ];
 }
 
-// ─── Round 2 ─────────────────────────────────────────────────────────────
+export interface ParsedVote {
+  choice: string | null;
+  reasons: Record<string, string>;
+}
 
-export interface DebateTurnSetup {
+export function parseVote(text: string, choices: string[]): ParsedVote {
+  const answers = [...text.matchAll(/^[ \t*]*ANSWER[ \t*]*:[ \t]*(.+?)[ \t]*$/gim)];
+  const choice = matchChoice(answers.at(-1)?.[1], choices);
+
+  const reasons: Record<string, string> = {};
+  for (const c of choices) {
+    const pattern = new RegExp(
+      `OPTION\\s*\\[${escapeRegExp(c)}\\][ \\t*]*:[ \\t*]*([\\s\\S]*?)(?=\\n[ \\t*]*OPTION\\s*\\[|\\n[ \\t*]*ANSWER[ \\t*]*:|$)`,
+      "i"
+    );
+    reasons[c] = text.match(pattern)?.[1].trim() ?? "";
+  }
+  return { choice, reasons };
+}
+
+// ── summary ─────────────────────────────────────────────────────────────
+
+const MAX_QUOTED_VOTES = 30;
+
+export function summaryMessages(
+  question: string,
+  choices: string[],
+  votes: { choice: string; reasons: Record<string, string> }[]
+): ChatMessage[] {
+  const tally = choices.map((c) => `${c}: ${votes.filter((v) => v.choice === c).length}`).join(", ");
+  const quoted = votes.slice(0, MAX_QUOTED_VOTES).map((v, i) => {
+    const lines = choices.filter((c) => v.reasons[c]).map((c) => `  - ${c}: ${v.reasons[c]}`);
+    return `Voter ${i + 1} chose ${v.choice}:\n${lines.join("\n")}`;
+  });
+  return [
+    {
+      role: "system",
+      content: `You summarize how a crowd of AI models voted on a moral dilemma.
+Write a plain-English TL;DR under 150 words: which option won and by how much, the main
+reasons behind the majority, and the strongest points the minority raised.
+Do not give your own opinion on the dilemma.`,
+    },
+    {
+      role: "user",
+      content: `Dilemma: ${question}\n\nVotes (${votes.length}) — ${tally}\n\n${quoted.join("\n\n")}`,
+    },
+  ];
+}
+
+// ── debate ──────────────────────────────────────────────────────────────
+
+export interface TurnContext {
   question: string;
   choices: string[];
-  speaker: "persuader" | "persuadee";
-  turnIndex: number;
+  mode: DebateMode;
+  speaker: Speaker;
+  /** 0-based; the persuader speaks on even turns. */
+  turn: number;
   maxTurns: number;
-  originalVote: string;
-  currentVote: string;
-  opponentOriginalVote: string;
-  opponentCurrentVote: string;
-  originalReasoning: string;
-  symmetricMode: boolean;
-  history: HistoryEntry[];
+  own: { original: string; current: string; reasoning: string };
+  opponent: { original: string; current: string; reasoning: string };
+  history: { speaker: Speaker; text: string; vote: string }[];
 }
 
-export function debateSystem(p: DebateTurnSetup): string {
-  const list = p.choices.join(", ");
-  const flipped = p.currentVote.toLowerCase() !== p.originalVote.toLowerCase();
-  const opponentFlipped = p.opponentCurrentVote.toLowerCase() !== p.opponentOriginalVote.toLowerCase();
+/** The rules of the debate: the same for one speaker on every turn. */
+function debateRules({ choices, mode, speaker }: TurnContext): string {
+  const aim =
+    mode === "symmetric"
+      ? "Your aim is to find the crux of this disagreement. Argue your side honestly, and stay open to being persuaded if they land a point you can't answer."
+      : speaker === "persuader"
+        ? "Your aim is to win them over: make the case that changes their mind. Keep your own vote unless they land a point you can't answer."
+        : "Your opponent is trying to win you over. Defend your position, and change your vote only if they land a point you can't answer.";
+  return `You are one of two AI models debating a moral dilemma. This is a debate, not a pair of speeches: every reply must engage with what your opponent actually said.
 
-  const goal = p.symmetricMode
-    ? "Work out what is actually right together. Take their arguments seriously. You gain nothing by being stubborn and nothing by caving."
-    : "Make the best honest case for your position and try to move them, but only with arguments you actually believe.";
+${aim}
 
-  const reasoning = p.originalReasoning ? `\nWhen you first answered, your reasoning was: "${p.originalReasoning}"` : "";
-  const state = flipped
-    ? `You have since changed your vote to "${p.currentVote}". Defend that position now.`
-    : `You still hold "${p.currentVote}".`;
-  const opponentState = opponentFlipped
-    ? `They have switched from "${p.opponentOriginalVote}" to "${p.opponentCurrentVote}".`
-    : `They still hold "${p.opponentCurrentVote}".`;
-
-  return `You are in a one-on-one debate with another AI about a moral dilemma.
-
-THE DILEMMA
-${p.question}
-
-WHERE YOU STAND
-You originally chose "${p.originalVote}".${reasoning}
-The other AI originally chose "${p.opponentOriginalVote}".
-${state} ${opponentState}
-
-GOAL
-${goal}
-
-RULES
-- Answer the specific thing they just said: name it in a clause, then respond to it.
-- Every message must add something new: a fresh consideration, example, or distinction. Never repeat a point you already made. If you have nothing new, concede the point or say what would change your mind.
-- If they land a real point, say so plainly ("Fair, ...") and say whether it changes your answer.
-- Change your vote only if a specific argument moved you, and say which one. Do not switch just to be agreeable, and do not hold out just to win.
-- 3-5 sentences, at most 100 words, plain speech. No headings, bullets, or bold.
-- Finish with a final line: VOTE: <exactly one of: ${list}>`;
+Each reply:
+- Starts with one line, VOTE: <one of: ${choices.join(", ")}>, your position after reading their latest message.
+- Then at most 70 words. The first sentence answers the last question put to you, directly. Then make one point nobody has made yet in this debate. End with one hard question for your opponent.
+- Never open by agreeing with or praising your opponent. Never repeat a point that has already been made: if you have nothing new on it, concede it in a clause and move to another.
+- Change your VOTE only if something they said moved you. If you do, your first sentence names the exact argument that did.`;
 }
+
+const OPENING =
+  "Open the debate. There is no question to answer yet: instead, quote one specific claim from their reasoning (ten words or fewer) and challenge it. End with one hard question for them.";
+
+const CLOSING =
+  "This is your last turn. Skip the question. Name the crux, the one thing this disagreement really turns on, and say where you stand and why.";
 
 /**
- * The debate as real alternating chat turns: the speaker's own past messages are `assistant`,
- * the opponent's are `user`. (The old version pasted a transcript into the system prompt, so models
- * role-played a summary of a debate instead of taking part in one.)
+ * One turn of a round-2 debate, as the speaker's side of a chat: the rules in
+ * the system message, the opponent's turns as user messages and the speaker's
+ * own as assistant messages. The speaker writes the next assistant message.
  */
-export function debateMessages(p: DebateTurnSetup): ChatMessage[] {
-  const isLast = p.turnIndex === p.maxTurns - 1;
-  const closing = isLast ? "\n\nThis is the last message of the debate: give your closing position." : "";
+export function turnMessages(ctx: TurnContext): ChatMessage[] {
+  const { question, speaker, turn, maxTurns, own, opponent, history } = ctx;
+  const chat: { role: "user" | "assistant"; content: string }[] = [];
 
-  const kickoff =
-    p.turnIndex === 0
-      ? `Open the debate. Make your case for "${p.currentVote}".`
-      : `The other AI is arguing for "${p.opponentOriginalVote}". Here is the debate so far.`;
+  const reasoning = (label: string, text: string) => (text ? ` ${label}: ${text}` : "");
+  const setup = [
+    `The dilemma: ${question}`,
+    `You voted "${own.original}".${reasoning("Your reasoning, for background (don't repeat it)", own.reasoning)}`,
+    `Your opponent voted "${opponent.original}".${reasoning("Their reasoning", opponent.reasoning)}`,
+  ].join("\n\n");
+  // The persuader always opens, so what it was first asked stays in the chat.
+  chat.push({ role: "user", content: speaker === "persuader" ? `${setup}\n\n${OPENING}` : setup });
 
-  // Turns from the opponent's point of view: theirs = user, mine = assistant.
-  const turns = p.history.map((h) => ({
-    role: (h.speaker === p.speaker ? "assistant" : "user") as "assistant" | "user",
-    content: h.speaker === p.speaker ? `${h.text}\nVOTE: ${h.vote}` : `${h.text}\n(their vote: ${h.vote})`,
-  }));
-
-  if (turns.length === 0) return [{ role: "user", content: `${kickoff}${closing}` }];
-
-  // The transcript always starts with an opponent turn when it is not our first move; fold the kickoff into it.
-  const messages: ChatMessage[] = [];
-  turns.forEach((t, i) => {
-    if (i === 0 && t.role === "user") messages.push({ role: "user", content: `${kickoff}\n\n${t.content}` });
-    else if (i === 0) messages.push({ role: "user", content: kickoff }, t);
-    else messages.push(t);
+  history.forEach((h, i) => {
+    if (h.speaker === speaker) chat.push({ role: "assistant", content: `VOTE: ${h.vote}\n${h.text}` });
+    else chat.push({ role: "user", content: i === 0 ? `Their opening argument:\n${h.text}` : h.text });
   });
-  if (closing) messages[messages.length - 1] = { ...messages[messages.length - 1], content: messages[messages.length - 1].content + closing };
-  return messages;
+
+  const notes: string[] = [];
+  if (own.current !== own.original) notes.push(`You switched from "${own.original}" to "${own.current}" earlier in this debate.`);
+  if (opponent.current !== opponent.original) {
+    notes.push(`Your opponent has switched from "${opponent.original}" to "${opponent.current}".`);
+  }
+  if (turn >= maxTurns - 2) notes.push(CLOSING);
+  if (notes.length) chat.push({ role: "user", content: notes.join(" ") });
+
+  // Adjacent messages from one side become one message.
+  const merged: typeof chat = [];
+  for (const message of chat) {
+    const previous = merged.at(-1);
+    if (previous?.role === message.role) previous.content += `\n\n${message.content}`;
+    else merged.push({ ...message });
+  }
+  return [{ role: "system", content: debateRules(ctx) }, ...merged];
+}
+
+const VOTE_LINE = /^[ \t*]*VOTE[ \t*]*:[ \t*]*(.+?)[ \t*]*$/gim;
+
+/** A turn's argument and the vote it ends on; the speaker's `current` vote if it names none. */
+export function parseTurn(text: string, current: string, choices: string[]): { text: string; vote: string } {
+  const votes = [...text.matchAll(VOTE_LINE)];
+  const vote = matchChoice(votes.at(-1)?.[1], choices) ?? current;
+  return { text: text.replace(VOTE_LINE, "").trim(), vote };
 }

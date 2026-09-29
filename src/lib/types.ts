@@ -1,66 +1,188 @@
-export interface ModelConfig {
-  id: string;
-  modelName: string;
-  provider: string;
-  baseUrl: string;
-  apiKey: string;
-  headerParser: string;
-  rpm: number;
-  intelligence: number;
-  requestCount: number;
+// Shared by the route handlers and the browser: the wire protocol and the
+// records the UI renders.
+
+export interface ChatMessage {
+  role: "system" | "user" | "assistant";
+  content: string;
 }
 
-export interface ModelConfigPublic extends Omit<ModelConfig, "apiKey"> {}
+/** A model flexrouter can serve. `id` is flexrouter's "provider/model" name. */
+export interface Model {
+  id: string;
+  provider: string;
+  name: string;
+  score: number;
+  vision: boolean;
+}
 
-export interface ResponseEntry {
-  modelId: string;
-  requestIndex: number;
-  status: "pending" | "streaming" | "done" | "failed";
-  reasoning: string;
-  optionReasons: Record<string, string>;
-  vote: string | null;
-  rawText: string;
+/** flexrouter's one status for a model (flexrouter/status.py). */
+export type ModelState = "ready" | "busy" | "struggling" | "needs_you" | "off";
+
+/** A model with its live status, for the routing panel. */
+export interface RosterModel extends Model {
+  state: ModelState;
+  reason: string;
+  /** Epoch seconds when the status clears on its own; null if it won't. */
+  until: number | null;
+}
+
+export interface Usage {
+  in: number;
+  out: number;
+}
+
+/** One failed try inside a single flexrouter request, as flexrouter reports it. */
+export interface Attempt {
+  model: string;
+  status: number | null;
+  message: string;
+  verdict: string | null;
+  ms: number | null;
+}
+
+// ── flexrouter's request log (GET /api/requests, ADR 0018) ──────────────
+
+export type RequestOutcome = "ok" | "failover" | "failed";
+
+/** One row of flexrouter's request log. */
+export interface RequestRow {
+  id: string;
+  /** ISO time; flexrouter writes it as "...+00:00Z", see parseAt(). */
+  at: string;
+  bucket: string;
+  ok: boolean;
+  answered_by: { provider: string; model: string } | null;
+  tokens_in: number;
+  tokens_out: number;
+  ms_total: number;
+  skipped_count: number;
+  outcome: RequestOutcome;
+  attempt_count: number;
+  client: string | null;
+}
+
+export interface RequestPage {
+  requests: RequestRow[];
+  total: number;
+}
+
+/** One step of a request's journey, in the order flexrouter took it. */
+export type JourneyStep =
+  | { kind: "skipped"; provider: string; model: string; reason: string; detail: string }
+  | {
+      kind: "failed";
+      provider: string;
+      model: string;
+      status: number | null;
+      message: string;
+      verdict: string;
+      ms: number | null;
+    }
+  | { kind: "answered"; provider: string; model: string; ms: number | null }
+  | { kind: "gave_up" };
+
+/** GET /api/requests/{id}: what flexrouter passed over, tried and got back. */
+export interface Journey {
+  id: string;
+  at: string;
+  bucket: string;
+  client: string | null;
+  ok: boolean;
+  outcome: RequestOutcome;
+  tokens_in: number;
+  tokens_out: number;
+  ms_total: number;
+  steps: JourneyStep[];
+}
+
+/** What Agora was doing when it sent a request; flexrouter doesn't know. */
+export type Phase = "extract" | "vote" | "summary" | "debate";
+
+/** A request made for a vote that didn't end in a vote. The vote asks again. */
+export interface Retry {
+  requestId: string | null;
+  /** The model that answered, when there was one. */
+  model: string | null;
+  reason: string;
+  journey: Journey | null;
+}
+
+export interface Vote {
+  slot: number;
+  /** The model answering; null until flexrouter names it. */
+  model: string | null;
+  status: "streaming" | "done" | "failed";
+  text: string;
+  choice: string | null;
+  reasons: Record<string, string>;
+  requestId: string | null;
+  /** The journey of the request that produced this vote, once it's finished. */
+  journey: Journey | null;
+  /** Earlier requests for this vote that didn't produce one. */
+  retries: Retry[];
+  ms?: number;
+  usage?: Usage;
   error?: string;
 }
 
 export type RunEvent =
-  | { type: "response_start"; modelId: string; requestIndex: number }
-  | { type: "response_token"; modelId: string; requestIndex: number; token: string }
-  | { type: "response_done"; modelId: string; requestIndex: number; vote: string | null; reasoning: string; optionReasons: Record<string, string> }
-  | { type: "response_error"; modelId: string; requestIndex: number; error: string }
-  | { type: "all_done" };
+  | { type: "models"; models: Model[] }
+  | { type: "request"; id: string; phase: Phase }
+  | { type: "choices"; choices: string[] }
+  | { type: "vote_start"; slot: number }
+  | { type: "vote_model"; slot: number; model: string }
+  | { type: "vote_token"; slot: number; token: string }
+  | { type: "vote_retry"; slot: number; retry: Retry }
+  | {
+      type: "vote_done";
+      slot: number;
+      /** Who gave this vote. It can be a model that was answering a different slot's request. */
+      model: string | null;
+      choice: string;
+      reasons: Record<string, string>;
+      ms: number;
+      usage: Usage;
+      requestId: string | null;
+      journey: Journey | null;
+    }
+  | { type: "summary_start"; model: string | null }
+  | { type: "summary_token"; token: string }
+  | { type: "error"; message: string }
+  | { type: "done" };
 
 export interface DebatePair {
-  persuaderId: string;
-  persuaderVote: string;
-  persuaderReasoning: string;
-  persuadeeId: string;
-  persuadeeVote: string;
-  persuadeeReasoning: string;
+  persuader: { model: string; choice: string; reasoning: string };
+  persuadee: { model: string; choice: string; reasoning: string };
 }
 
-export interface DebateTurn {
-  speaker: "persuader" | "persuadee";
-  text: string;
-  vote: string;
-  flipped: boolean;
-  done: boolean;
-}
+export type Speaker = "persuader" | "persuadee";
+
+/**
+ * "persuade": the majority voter sets out to change the minority voter's mind.
+ * "symmetric": both argue their side and stay open to the other's.
+ */
+export type DebateMode = "persuade" | "symmetric";
 
 export type DebateEvent =
-  | { type: "pair_start"; pairIndex: number }
-  | { type: "turn_start"; pairIndex: number; turnIndex: number; speaker: "persuader" | "persuadee" }
-  | { type: "turn_token"; pairIndex: number; turnIndex: number; token: string }
-  | { type: "turn_done"; pairIndex: number; turnIndex: number; text: string; vote: string; flipped: boolean }
-  | { type: "verdict"; pairIndex: number; finalVotePersuader: string; finalVotePersuadee: string; flippedPersuader: boolean; flippedPersuadee: boolean }
-  | { type: "all_done" };
+  | { type: "pair_start"; pair: number }
+  | { type: "turn_start"; pair: number; turn: number; speaker: Speaker }
+  | { type: "turn_token"; pair: number; turn: number; token: string }
+  | { type: "turn_done"; pair: number; turn: number; text: string; vote: string; requestId: string | null }
+  | { type: "request"; id: string; phase: Phase }
+  | {
+      type: "verdict";
+      pair: number;
+      persuader: { finalChoice: string; flipped: boolean };
+      persuadee: { finalChoice: string; flipped: boolean };
+    }
+  | { type: "error"; message: string }
+  | { type: "done" };
 
-export interface PairState {
-  started: boolean;
-  turns: DebateTurn[];
-  finalVotePersuader: string | null;
-  finalVotePersuadee: string | null;
-  flippedPersuader: boolean | null;
-  flippedPersuadee: boolean | null;
-  done: boolean;
+/** What /api/flexrouter reports for the live panels. */
+export interface FlexrouterSnapshot {
+  connected: boolean;
+  error?: string;
+  dashboardUrl: string;
+  models: RosterModel[];
+  spentUsd: number;
 }

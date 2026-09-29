@@ -1,19 +1,21 @@
 import type { Metadata } from "next";
+import localFont from "next/font/local";
 import "./globals.css";
 
+// Geist, bundled the same way flexrouter's dashboard ships it.
+const geist = localFont({ src: "./fonts/Geist.woff2", variable: "--font-geist", display: "swap" });
+const geistMono = localFont({ src: "./fonts/GeistMono.woff2", variable: "--font-geist-mono", display: "swap" });
+
 export const metadata: Metadata = {
-  title: "Agora — Ethical Dilemma Arena",
-  description: "See how every AI model votes on moral dilemmas",
+  title: "Agora · a flexrouter showcase",
+  description:
+    "Ask a moral dilemma to every free-tier model you have at once, routed through flexrouter, and watch the consensus form.",
 };
 
-export default function RootLayout({
-  children,
-}: Readonly<{
-  children: React.ReactNode;
-}>) {
+export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="en" className="h-full antialiased">
-      <body className="min-h-full flex flex-col">{children}<span className="watermark">powered by flexrouter</span></body>
+    <html lang="en" className={`${geist.variable} ${geistMono.variable}`}>
+      <body>{children}</body>
     </html>
   );
 }
